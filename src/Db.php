@@ -582,6 +582,12 @@ class Db extends Db\Core
             $this->errors['transaction'] = $e->getMessage();
 
             return false;
+        } catch (\Throwable $e) {
+            // an Error, or Leaf ending the request early from inside the callback:
+            // not ours to swallow, but never leave the transaction open behind it
+            $this->rollback();
+
+            throw $e;
         }
     }
 }

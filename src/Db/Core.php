@@ -510,14 +510,20 @@ class Core
         }
 
         $queryStartedAt = microtime(true);
+        $inTransaction = $this->connection($this->currentConnection)->inTransaction();
 
-        if (count($state['bindings']) === 0) {
-            $this->queryResult = $this->connection($this->currentConnection)->query($state['query']);
-        } else {
-            $stmt = $this->connection($this->currentConnection)->prepare($state['query']);
-            $stmt->execute($state['bindings']);
+        try {
+            $this->queryResult = $this->run($state['query'], $state['bindings']);
+        } catch (\PDOException $e) {
+            // A long-lived process outlives its connection: the server drops
+            // idle ones. Reconnect once, unless a transaction was open, since
+            // the work done inside it is gone and repeating one query would hide that.
+            if ($inTransaction || !$this->lostConnection($e)) {
+                throw $e;
+            }
 
-            $this->queryResult = $stmt;
+            $this->close();
+            $this->queryResult = $this->run($state['query'], $state['bindings']);
         }
 
         if (function_exists('crash')) {
@@ -529,6 +535,70 @@ class Core
         Builder::$bindings = [];
 
         return $this->queryResult;
+    }
+
+    /**
+     * Send a query to the current connection
+     *
+     * @return \PDOStatement
+     */
+    protected function run(string $query, array $bindings)
+    {
+        $connection = $this->connection($this->currentConnection);
+
+        if (count($bindings) === 0) {
+            return $connection->query($query);
+        }
+
+        $statement = $connection->prepare($query);
+        $statement->execute($bindings);
+
+        return $statement;
+    }
+
+    /**
+     * Did this error come from the server closing the connection?
+     */
+    protected function lostConnection(\Throwable $e): bool
+    {
+        foreach ([
+            'server has gone away',
+            'Lost connection',
+            'disconnected by the server',
+            'no connection to the server',
+            'server closed the connection unexpectedly',
+            'Error while sending',
+            'Broken pipe',
+        ] as $sign) {
+            if (stripos($e->getMessage(), $sign) !== false) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Drop everything one request left behind, so the next request served by
+     * the same process starts clean: a query that was built but never run,
+     * and any transaction that was never committed.
+     */
+    public function resetRequestState(): void
+    {
+        foreach ($this->connections as $connection) {
+            try {
+                if ($connection instanceof \PDO && $connection->inTransaction()) {
+                    $connection->rollBack();
+                }
+            } catch (\Throwable $e) {
+                // the connection is already gone, and its transaction with it
+            }
+        }
+
+        $this->clearState();
+        $this->eager = [];
+        $this->queryResult = null;
+        $this->currentConnection = null;
     }
 
     /**
@@ -855,6 +925,10 @@ class Core
         $this->added = [];
         $this->params = [];
         $this->errors = [];
+
+        // the builder collects bindings statically; a query that failed or
+        // was abandoned must not hand them to the next one
+        Builder::$bindings = [];
     }
 
     /**

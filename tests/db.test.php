@@ -282,3 +282,99 @@ test('hidden removes fields whose value is null', function () {
         expect($r)->not->toHaveKey('reset_token');
     }
 });
+
+test('resetRequestState rolls back a transaction the request never committed', function () {
+    $db = testDb();
+
+    $db->beginTransaction();
+    $db->insert('users')->params(['name' => 'Ghost', 'email' => 'ghost@leafphp.dev'])->execute();
+
+    $db->resetRequestState();
+
+    expect($db->connection()->inTransaction())->toBeFalse()
+        ->and($db->select('users')->where('name', 'Ghost')->all())->toBe([]);
+});
+
+test('resetRequestState forgets a query that was built but never run', function () {
+    $db = testDb();
+
+    $db->select('users')->where('role', 'admin')->with('posts')->hidden('email');
+    $db->resetRequestState();
+
+    $members = $db->select('users')->where('role', 'member')->all();
+
+    expect($members)->toHaveCount(2)
+        ->and($members[0])->toHaveKey('email')
+        ->and($members[0])->not->toHaveKey('posts');
+});
+
+test('a failed query does not hand its bindings to the next one', function () {
+    $db = testDb();
+
+    try {
+        $db->select('no_such_table')->where('role', 'admin')->all();
+    } catch (\PDOException $e) {
+        // expected
+    }
+
+    expect($db->select('users')->where('role', 'member')->all())->toHaveCount(2);
+});
+
+test('transaction() rolls back and rethrows when the callback throws an Error', function () {
+    $db = testDb();
+
+    $run = function () use ($db) {
+        $db->transaction(function ($db) {
+            $db->insert('users')->params(['name' => 'Ghost', 'email' => 'ghost@leafphp.dev'])->execute();
+
+            throw new \Error('request ended early');
+        });
+    };
+
+    expect($run)->toThrow(\Error::class, 'request ended early');
+    expect($db->connection()->inTransaction())->toBeFalse()
+        ->and($db->select('users')->where('name', 'Ghost')->all())->toBe([]);
+});
+
+test('a query reconnects once when the server has dropped the connection', function () {
+    $dropped = new class ('sqlite::memory:') extends \PDO {
+        public function prepare(string $query, array $options = []): \PDOStatement|false
+        {
+            throw new \PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away');
+        }
+    };
+
+    $resolved = 0;
+    $db = new Db();
+    $db->connectionResolver(function () use (&$resolved, $dropped) {
+        $resolved++;
+
+        if ($resolved === 1) {
+            return $dropped;
+        }
+
+        return testDb()->connection();
+    });
+
+    expect($db->select('users')->where('role', 'member')->all())->toHaveCount(2)
+        ->and($resolved)->toBe(2);
+});
+
+test('a dropped connection inside a transaction is not retried', function () {
+    $dropped = new class ('sqlite::memory:') extends \PDO {
+        public function prepare(string $query, array $options = []): \PDOStatement|false
+        {
+            throw new \PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away');
+        }
+    };
+
+    $db = new Db();
+    $db->connection($dropped);
+    $db->beginTransaction();
+
+    $query = function () use ($db) {
+        $db->select('users')->where('role', 'member')->all();
+    };
+
+    expect($query)->toThrow(\PDOException::class, 'gone away');
+});
