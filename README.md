@@ -2,7 +2,7 @@
 <p align="center">
   <br><br>
   <img src="https://leafphp.netlify.app/assets/img/leaf3-logo.png" height="100"/>
-  <h1 align="center">Leaf Db v4</h1>
+  <h1 align="center">Leaf Db v5</h1>
   <br><br>
 </p>
 
@@ -35,7 +35,7 @@ $db = new Leaf\Db();
 $db->connect('127.0.0.1', 'dbName', 'user', 'password');
 ```
 
-If you're using leaf db in a leaf 4 app, you will have access to the `db` global
+If you're using leaf db in a Leaf app, you will have access to the `db` global
 
 ```php
 db()->connect('127.0.0.1', 'dbName', 'user', 'password');
