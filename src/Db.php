@@ -18,6 +18,11 @@ use Leaf\Db\Utils;
 class Db extends Db\Core
 {
     /**
+     * Column names of tables checked by first() and last()
+     */
+    protected $tableColumns = [];
+
+    /**
      * Create a database if it doesn't exist
      *
      * @param string $db The name of the database to create
@@ -154,22 +159,238 @@ class Db extends Db\Core
 
     /**
      * Find the first matching item for current query
+     *
+     * @param string|null $key The column to order by if the query has no order (defaults to id if the table has it)
      */
-    public function first()
+    public function first(?string $key = null)
     {
-        $this->query .= ' ORDER BY id ASC LIMIT 1';
+        [$query, $offset] = $this->stripTrailingLimit((string) $this->query);
+
+        if ($this->findTopLevel($query, 'LIMIT') !== null) {
+            // a limit we can't rewrite (like LIMIT ?), so run the query as written
+            return $this->fetchAssoc();
+        }
+
+        if ($this->findTopLevel($query, 'ORDER BY') === null) {
+            $key = $key ?? ($this->tableHasColumn('id') ? 'id' : null);
+
+            if ($key !== null) {
+                $query .= " ORDER BY $key ASC";
+            }
+        }
+
+        $this->query = $this->withLimitOne($query, $offset);
 
         return $this->fetchAssoc();
     }
 
     /**
      * Find the last matching item for current query
+     *
+     * @param string|null $key The column to order by if the query has no order (defaults to id if the table has it)
+     *
+     * @throws \LogicException If the query has no order and no key column
      */
-    public function last()
+    public function last(?string $key = null)
     {
-        $this->query .= ' ORDER BY id DESC LIMIT 1';
+        [$query, $offset] = $this->stripTrailingLimit((string) $this->query);
+        $orderBy = $this->findTopLevel($query, 'ORDER BY');
+
+        if ($orderBy !== null) {
+            $query = substr($query, 0, $orderBy) . 'ORDER BY '
+                . $this->reverseOrder(substr($query, $orderBy + strlen('ORDER BY')));
+        } else {
+            $key = $key ?? ($this->tableHasColumn('id') ? 'id' : null);
+
+            if ($key === null) {
+                $this->clearState();
+
+                throw new \LogicException('last() needs an orderBy() or an id column');
+            }
+
+            $query .= " ORDER BY $key DESC";
+        }
+
+        if ($this->findTopLevel($query, 'LIMIT') !== null) {
+            $this->clearState();
+
+            throw new \LogicException('last() cannot rewrite this query\'s LIMIT; use limit() with a number');
+        }
+
+        $this->query = $this->withLimitOne($query, $offset);
 
         return $this->fetchAssoc();
+    }
+
+    /**
+     * Check if the current table has exactly one column with a name
+     *
+     * @param string $column The name of the column to look for
+     *
+     * @return bool true if the column exists and is not ambiguous
+     */
+    protected function tableHasColumn(string $column): bool
+    {
+        if (!$this->table) {
+            return false;
+        }
+
+        $cacheKey = $this->currentConnection . '|' . $this->table;
+
+        if (!isset($this->tableColumns[$cacheKey])) {
+            $columns = [];
+
+            try {
+                $statement = $this->connection($this->currentConnection)
+                    ->query("SELECT * FROM {$this->table} LIMIT 0");
+
+                for ($i = 0; $i < $statement->columnCount(); $i++) {
+                    $columns[] = $statement->getColumnMeta($i)['name'] ?? null;
+                }
+            } catch (\Throwable $e) {
+                // can't inspect the table, so treat the column as missing
+            }
+
+            $this->tableColumns[$cacheKey] = $columns;
+        }
+
+        return count(array_keys($this->tableColumns[$cacheKey], $column, true)) === 1;
+    }
+
+    /**
+     * Remove numeric limit and offset clauses from the end of a query
+     *
+     * @param string $query The query to modify
+     *
+     * @return array The query without the clauses, and the offset it had
+     */
+    protected function stripTrailingLimit(string $query): array
+    {
+        $offset = null;
+
+        while (true) {
+            if (preg_match('/\s+LIMIT\s+(\d+)\s*,\s*\d+\s*$/i', $query, $match, PREG_OFFSET_CAPTURE)) {
+                $offset = $match[1][0];
+            } elseif (preg_match('/\s+OFFSET\s+(\d+)\s*$/i', $query, $match, PREG_OFFSET_CAPTURE)) {
+                $offset = $match[1][0];
+            } elseif (!preg_match('/\s+LIMIT\s+\d+\s*$/i', $query, $match, PREG_OFFSET_CAPTURE)) {
+                return [$query, $offset];
+            }
+
+            $query = substr($query, 0, $match[0][1]);
+        }
+    }
+
+    /**
+     * Limit a query to one row
+     *
+     * @param string $query The query to modify
+     * @param string|null $offset The offset to keep
+     */
+    protected function withLimitOne(string $query, ?string $offset): string
+    {
+        return $query . ' LIMIT 1' . ($offset !== null ? " OFFSET $offset" : '');
+    }
+
+    /**
+     * Reverse the direction of each column in an order clause
+     *
+     * @param string $clause The columns after ORDER BY
+     */
+    protected function reverseOrder(string $clause): string
+    {
+        $items = [];
+
+        foreach ($this->splitTopLevel($clause, ',') as $item) {
+            $item = trim($item);
+
+            if (preg_match('/^(.*?)\s+(ASC|DESC)$/is', $item, $match)) {
+                $items[] = $match[1] . (strtoupper($match[2]) === 'ASC' ? ' DESC' : ' ASC');
+            } else {
+                $items[] = "$item DESC";
+            }
+        }
+
+        return implode(', ', $items);
+    }
+
+    /**
+     * Find the last keyword in a query that is outside quotes and brackets
+     *
+     * @param string $query The query to search
+     * @param string $keyword The keyword to find
+     *
+     * @return int|null The position of the keyword, or null if not found
+     */
+    protected function findTopLevel(string $query, string $keyword): ?int
+    {
+        $found = null;
+        $length = strlen($keyword);
+
+        $this->scanTopLevel($query, function (int $i) use ($query, $keyword, $length, &$found) {
+            if (
+                strncasecmp(substr($query, $i, $length), $keyword, $length) === 0
+                && ($i === 0 || ctype_space($query[$i - 1]))
+                && ($i + $length === strlen($query) || ctype_space($query[$i + $length]))
+            ) {
+                $found = $i;
+            }
+        });
+
+        return $found;
+    }
+
+    /**
+     * Split a string on a character that is outside quotes and brackets
+     *
+     * @param string $value The string to split
+     * @param string $separator The character to split on
+     */
+    protected function splitTopLevel(string $value, string $separator): array
+    {
+        $parts = [];
+        $start = 0;
+
+        $this->scanTopLevel($value, function (int $i) use ($value, $separator, &$parts, &$start) {
+            if ($value[$i] === $separator) {
+                $parts[] = substr($value, $start, $i - $start);
+                $start = $i + 1;
+            }
+        });
+
+        $parts[] = substr($value, $start);
+
+        return $parts;
+    }
+
+    /**
+     * Visit each position in a string that is outside quotes and brackets
+     *
+     * @param string $value The string to scan
+     * @param callable $visit The function to call with each position
+     */
+    protected function scanTopLevel(string $value, callable $visit): void
+    {
+        $depth = 0;
+        $quote = null;
+
+        for ($i = 0, $length = strlen($value); $i < $length; $i++) {
+            $char = $value[$i];
+
+            if ($quote !== null) {
+                if ($char === $quote) {
+                    $quote = null;
+                }
+            } elseif ($char === "'" || $char === '"' || $char === '`') {
+                $quote = $char;
+            } elseif ($char === '(') {
+                $depth++;
+            } elseif ($char === ')') {
+                $depth--;
+            } elseif ($depth === 0) {
+                $visit($i);
+            }
+        }
     }
 
     /**

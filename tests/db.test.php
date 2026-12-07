@@ -53,6 +53,57 @@ test('find, first and last fetch single rows', function () {
     expect($db->select('users')->find(2)['name'])->toBe('Darko');
 });
 
+test('first and last keep an orderBy already on the query', function () {
+    $db = testDb();
+
+    expect($db->select('users')->orderBy('name', 'asc')->first()['name'])->toBe('Ama');
+    expect($db->select('users')->orderBy('id', 'desc')->first()['name'])->toBe('Ama');
+    expect($db->select('users')->orderBy('name', 'asc')->last()['name'])->toBe('Mika');
+
+    // ORDER BY role ASC, name ASC => Mika, Ama, Darko
+    expect($db->select('users')->orderBy('name', 'asc')->orderBy('role', 'asc')->last()['name'])->toBe('Darko');
+});
+
+test('first replaces an existing limit and keeps the offset', function () {
+    $db = testDb();
+
+    expect($db->select('users')->limit(2)->first()['name'])->toBe('Mika');
+    expect($db->select('users')->limit(2)->offset(1)->first()['name'])->toBe('Darko');
+    expect($db->select('users')->limit(5)->last()['name'])->toBe('Ama');
+});
+
+test('first and last work on tables without an id column', function () {
+    $db = testDb();
+    $db->query('CREATE TABLE user_roles (user_id INTEGER NOT NULL, role TEXT NOT NULL)')->execute();
+    $db->query("INSERT INTO user_roles (user_id, role) VALUES (2, 'editor'), (1, 'owner')")->execute();
+
+    expect($db->select('user_roles')->first())->toHaveKey('user_id');
+    expect($db->select('user_roles')->first('user_id')['role'])->toBe('owner');
+    expect($db->select('user_roles')->last('user_id')['role'])->toBe('editor');
+    expect($db->select('user_roles')->orderBy('role', 'asc')->last()['role'])->toBe('owner');
+
+    expect(fn () => $db->select('user_roles')->last())
+        ->toThrow(\LogicException::class, 'last() needs an orderBy() or an id column');
+
+    // the failed last() must not leave its query behind for the next one
+    expect($db->select('users')->first()['name'])->toBe('Mika');
+});
+
+test('first works on raw queries and joins', function () {
+    $db = testDb();
+
+    expect($db->query('SELECT 1 AS one')->first())->toBe(['one' => 1]);
+
+    $post = $db
+        ->query('SELECT users.name, posts.title FROM posts JOIN users ON users.id = posts.user_id ORDER BY posts.id DESC')
+        ->first();
+
+    expect($post)->toBe(['name' => 'Darko', 'title' => 'My first post']);
+
+    // both tables have an id column, so no implicit ORDER BY id is added
+    expect($db->select('posts JOIN users ON users.id = posts.user_id', 'posts.title')->first())->toHaveKey('title');
+});
+
 test('fetching a missing row returns an empty result instead of crashing', function () {
     $db = testDb();
 
