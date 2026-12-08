@@ -378,3 +378,42 @@ test('a dropped connection inside a transaction is not retried', function () {
 
     expect($query)->toThrow(\PDOException::class, 'gone away');
 });
+
+test('a single-row read on one connection does not lock sqlite for another', function (string $read) {
+    $file = tempnam(sys_get_temp_dir(), 'leafdb');
+
+    $connect = function () use ($file): \Leaf\Db {
+        $db = new \Leaf\Db();
+        $db->connect(['dbtype' => 'sqlite', 'dbname' => $file]);
+
+        // fail fast instead of waiting a minute for the lock
+        $db->connection()->setAttribute(PDO::ATTR_TIMEOUT, 1);
+
+        return $db;
+    };
+
+    $reader = $connect();
+    $reader->query('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)')->execute();
+    $reader->query("INSERT INTO users (name) VALUES ('Mika'), ('Darko'), ('Ama')")->execute();
+
+    $writer = $connect();
+
+    // each of these reads one row and leaves more behind
+    $query = $reader->select('users')->where('id', '>', 0);
+
+    if ($read === 'first') {
+        $query->first();
+    } elseif ($read === 'column') {
+        $query->column();
+    } else {
+        $query->count();
+    }
+
+    $writer->insert('users')->params(['name' => 'Kofi'])->execute();
+
+    expect($writer->select('users')->count())->toBe(4);
+
+    $reader->close();
+    $writer->close();
+    @unlink($file);
+})->with(['first', 'column', 'count']);

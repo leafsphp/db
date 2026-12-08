@@ -620,7 +620,10 @@ class Core
     {
         $this->execute();
 
-        return $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+        $column = $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+        $this->queryResult->closeCursor();
+
+        return $column;
     }
 
     /**
@@ -643,7 +646,10 @@ class Core
             $this->query = "SELECT COUNT(*) FROM ($originalQuery) leaf_count_source";
             $this->execute();
 
-            return (int) $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+            $count = (int) $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+            $this->queryResult->closeCursor();
+
+            return $count;
         } catch (\Throwable $th) {
             $this->query = $originalQuery;
             $this->bindings = $originalBindings;
@@ -675,6 +681,11 @@ class Core
         $this->execute();
 
         $result = $this->queryResult->fetch(\PDO::FETCH_ASSOC);
+
+        // one row is all this read wants. A cursor left open keeps a read
+        // lock on sqlite, and a write from another connection then fails
+        // with "database is locked"
+        $this->queryResult->closeCursor();
 
         // no matching row — bail before decorating a non-result
         if (!$result) {
