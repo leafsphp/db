@@ -161,7 +161,10 @@ class Core
                 $this->config('dbUrl') ?? $this->dsn(),
                 $dbtype === 'sqlite' ? null : $this->config('username'),
                 $dbtype === 'sqlite' ? null : $this->config('password'),
-                array_merge(
+                
+                # PDO attributes are int keys, array_merge would renumber them
+                # from 0 and apply every option to the wrong attribute
+                array_replace(
                     $this->config('pdoOptions') ?? [],
                     $pdoOptions
                 )
@@ -620,7 +623,12 @@ class Core
     {
         $this->execute();
 
-        return $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+        $column = $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+
+        // free the statement tp prevent unfinished sqlite read from keeping the file locked
+        $this->queryResult->closeCursor();
+
+        return $column;
     }
 
     /**
@@ -643,7 +651,10 @@ class Core
             $this->query = "SELECT COUNT(*) FROM ($originalQuery) leaf_count_source";
             $this->execute();
 
-            return (int) $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+            $count = (int) $this->queryResult->fetch(\PDO::FETCH_COLUMN);
+            $this->queryResult->closeCursor();
+
+            return $count;
         } catch (\Throwable $th) {
             $this->query = $originalQuery;
             $this->bindings = $originalBindings;
@@ -676,7 +687,11 @@ class Core
 
         $result = $this->queryResult->fetch(\PDO::FETCH_ASSOC);
 
-        // no matching row — bail before decorating a non-result
+        # only one row is wanted: free the statement, since an unfinished
+        # sqlite read keeps the database file locked for other connections (Issue #40)
+        $this->queryResult->closeCursor();
+
+        # no matching row exit before decorating a no -result
         if (!$result) {
             $this->hidden = [];
             $this->eager = [];
@@ -914,6 +929,13 @@ class Core
 
     /**
      * Prepare leaf db to handle next query
+     * 
+     * This method resets the internal state of the database object, clearing any
+     * previous query, bindings, and other temporary data to ensure the next query
+     * starts with a clean state.
+     * 
+     *  - the builder collects bindings statically; a query that failed or
+     *  - was abandoned must not hand them to the next one
      */
     protected function clearState()
     {
@@ -926,8 +948,6 @@ class Core
         $this->params = [];
         $this->errors = [];
 
-        // the builder collects bindings statically; a query that failed or
-        // was abandoned must not hand them to the next one
         Builder::$bindings = [];
     }
 
